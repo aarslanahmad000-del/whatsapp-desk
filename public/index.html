@@ -30,7 +30,9 @@ td{padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:middle}t
 .prod a{color:var(--ink)}.num{white-space:nowrap;font-variant-numeric:tabular-nums}
 .tag{display:inline-block;padding:2px 9px;border-radius:99px;background:var(--soft);color:var(--brand);font-size:12px;font-weight:600;white-space:nowrap}
 .tag.warn{background:var(--warnbg);color:var(--warn)}
-.bar{width:140px;height:6px;border-radius:9px;background:var(--line)}.bar i{display:block;height:100%;border-radius:9px;background:var(--brand)}
+.chip{display:inline-block;margin:2px 4px 0 0;padding:1px 8px;border-radius:99px;border:1px solid var(--line);font-size:11px;color:var(--mute)}
+.panel{display:flex;gap:12px;flex-wrap:wrap;align-items:end;padding:16px;margin-bottom:14px}.panel label{display:grid;gap:4px;font-size:12px;color:var(--mute)}
+.note{padding:12px 16px;margin-bottom:14px;background:var(--warnbg);display:flex;gap:10px;flex-wrap:wrap;align-items:center}.note input{flex:1;min-width:240px}
 details{margin-bottom:10px}summary{cursor:pointer;padding:14px 16px;display:flex;gap:10px;align-items:center;justify-content:space-between}
 .pager{display:flex;justify-content:flex-end;gap:8px;align-items:center;margin-top:12px}
 #msg{position:fixed;right:16px;bottom:16px;background:#101828;color:#fff;padding:10px 14px;border-radius:8px}
@@ -48,10 +50,12 @@ details{margin-bottom:10px}summary{cursor:pointer;padding:14px 16px;display:flex
   <aside><b>WhatsApp Desk</b><nav id="nav" style="display:contents"></nav><button id="logout">Sign out</button></aside>
   <main>
     <header><div><h2 id="title"></h2><small id="when"></small></div><button id="csv">Export CSV</button></header>
+    <form id="connect" class="card note" hidden><span>Connect Shopify to change numbers</span><input type="url" placeholder="Web app URL" pattern="https://script\.google\.com/.+" required><button class="primary">Save</button></form>
     <section id="kpis" class="kpis"></section>
     <div class="tools" id="tools">
       <input id="q" type="search" placeholder="Search product, number or agent">
-      <select id="fn" aria-label="Filter by number"></select>
+      <select id="fn" aria-label="Filter by agent"></select>
+      <select id="fc" aria-label="Filter by collection"></select>
     </div>
     <div id="view"></div>
   </main>
@@ -60,81 +64,146 @@ details{margin-bottom:10px}summary{cursor:pointer;padding:14px 16px;display:flex
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
-import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+import { getFirestore, doc, setDoc, onSnapshot, deleteField } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 const app = initializeApp(await (await fetch('/__/firebase/init.json')).json()), auth = getAuth(app), db = getFirestore(app);
 const DATA = 'https://raw.githubusercontent.com/aarslanahmad000-del/whatsapp-desk/main/data.json';
 const ADMIN = 'https://admin.shopify.com/store/al-buraq-9451/products/';
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = n => n.replace(/^92(\d{3})(\d{7})$/, '0$1 $2');
-const VIEWS = { agents: 'Numbers & agents', mixed: 'Mixed numbers', listings: 'All listings' };
-let products = [], agents = {}, off = {}, view = 'agents', page = 0, stop;
+const VIEWS = { agents: 'Agents', mixed: 'Mixed numbers', listings: 'All listings' };
+let products = [], agents = {}, off = {}, config = {}, changes = {}, synced = 0, view = 'agents', open = '', page = 0, busy = false, stop;
 
+const openGroups = new Set();
 const toast = t => { $('msg').textContent = t; $('msg').hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => $('msg').hidden = true, 2500); };
 const key = t => t.toLowerCase().replace(/buy\s*\d\s*get\s*\d\s*(free)?|\bcopy\b|[^a-z0-9]+/g, ' ').trim();
 const tally = list => Object.entries(list.reduce((m, p) => (p.number && (m[p.number] = (m[p.number] || 0) + 1), m), {})).sort((a, b) => b[1] - a[1]);
+const allNumbers = () => { const count = Object.fromEntries(tally(products)); return [...new Set([...Object.keys(count), ...Object.keys(agents).filter(n => agents[n])])].map(n => [n, count[n] || 0]).sort((a, b) => b[1] - a[1]); };
+const label = n => (agents[n] ? agents[n] + ' · ' : '') + fmt(n);
+const toIntl = v => { const d = v.replace(/\D/g, '').replace(/^0092|^92|^0/, ''); return /^3\d{9}$/.test(d) ? '92' + d : ''; };
 const groups = () => Object.values(products.reduce((m, p) => ((m[key(p.title)] ||= []).push(p), m), {}));
 const mixed = () => groups().filter(g => tally(g).length > 1).sort((a, b) => b.length - a.length);
 const hit = p => {
   const q = $('q').value.toLowerCase().replace(/^0(?=3)/, '92').trim(), n = $('fn').value;
-  return (!n || p.number === n) && `${p.title} ${p.number} ${agents[p.number] || ''}`.toLowerCase().includes(q);
+  const c = $('fc').value;
+  return (!n || p.number === n) && (!c || p.collections?.includes(c)) && `${p.title} ${p.number} ${agents[p.number] || ''} ${(p.collections || []).join(' ')}`.toLowerCase().includes(q);
 };
-const product = p => `<div class="prod">${p.image ? `<img loading="lazy" src="${esc(p.image)}&width=80" alt="">` : ''}<a href="https://www.alburaqhub.com/products/${esc(p.handle)}" target="_blank" rel="noopener">${esc(p.title)}</a></div>`;
-const numberCell = n => n ? `<span class="num">${esc(fmt(n))}</span><br><small>${esc(agents[n] || 'Unassigned')}</small>` : '<span class="tag warn">No number</span>';
-const rows = (list, common) => list.map(p => `<tr><td>${product(p)}</td><td>${numberCell(p.number)}</td>
+const product = p => `<div class="prod">${p.image ? `<img loading="lazy" src="${esc(p.image)}&width=80" alt="">` : ''}<div><a href="https://www.alburaqhub.com/products/${esc(p.handle)}" target="_blank" rel="noopener">${esc(p.title)}</a><div>${(p.collections || []).map(c => `<span class="chip">${esc(c)}</span>`).join('')}</div></div></div>`;
+const picker = p => {
+  const list = allNumbers().map(([n]) => `<option value="${n}"${n === p.number ? ' selected' : ''}>${esc(label(n))}</option>`).join('');
+  return `<select data-id="${p.id}" aria-label="Number" ${config.api && !busy ? '' : 'disabled'}>${p.number ? '' : '<option value="">No number</option>'}${list}<option value="new">Other number…</option></select>`;
+};
+const rows = (list, common) => list.map(p => `<tr><td>${product(p)}</td><td>${picker(p)}</td>
   <td>${common && p.number !== common ? '<span class="tag warn">Differs</span>' : ''}</td>
-  <td><a href="${ADMIN}${p.id}" target="_blank" rel="noopener">Edit in Shopify</a></td></tr>`).join('');
+  <td><a href="${ADMIN}${p.id}" target="_blank" rel="noopener">Open in Shopify</a></td></tr>`).join('');
 const table = (head, body) => `<div class="card scroll"><table><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead><tbody>${body || `<tr><td colspan="${head.length}" class="mute">No results</td></tr>`}</tbody></table></div>`;
 
 function draw() {
-  const nums = tally(products), conflicts = mixed();
+  const nums = allNumbers(), conflicts = mixed();
   $('nav').innerHTML = Object.entries(VIEWS).map(([k, l]) => `<button data-v="${k}" class="${k === view ? 'on' : ''}">${l}<span>${k === 'agents' ? nums.length : k === 'mixed' ? conflicts.length : products.length}</span></button>`).join('');
-  $('title').textContent = VIEWS[view];
+  $('title').textContent = open ? agents[open] || fmt(open) : VIEWS[view];
+  $('connect').hidden = !!config.api;
+  $('kpis').hidden = !!open;
   $('kpis').innerHTML = [['Listings', products.length], ['WhatsApp numbers', nums.length], ['Numbers with agent', `${nums.filter(([n]) => agents[n]).length} / ${nums.length}`],
     ['Products with mixed numbers', conflicts.length], ['Listings without number', products.filter(p => !p.number).length]]
     .map(([l, v]) => `<div class="card kpi"><small>${l}</small><strong>${v}</strong></div>`).join('');
-  const chosen = $('fn').value;
-  $('fn').innerHTML = '<option value="">All numbers</option>' + nums.map(([n]) => `<option value="${n}">${esc(fmt(n))}${agents[n] ? ' · ' + esc(agents[n]) : ''}</option>`).join('');
-  $('fn').value = chosen;
-  $('tools').hidden = view === 'agents';
-  if (view === 'agents') {
-    $('view').innerHTML = table(['Number', 'Agent', 'Status', 'Listings', 'Share', ''], nums.map(([n, c]) => {
-      const share = Math.round(c / products.length * 100);
-      return `<tr><td class="num"><a href="https://wa.me/${n}" target="_blank" rel="noopener">${esc(fmt(n))}</a></td>
-        <td><input data-n="${n}" value="${esc(agents[n])}" placeholder="Agent name" aria-label="Agent for ${n}"></td>
-        <td><select data-s="${n}" aria-label="Status"><option value="">Active</option><option value="1"${off[n] ? ' selected' : ''}>Off</option></select>${off[n] ? ` <span class="tag warn">${c} affected</span>` : ''}</td>
-        <td>${c}</td><td><div class="bar"><i style="width:${share}%"></i></div><small>${share}%</small></td>
-        <td><button data-open="${n}">View listings</button></td></tr>`;
-    }).join(''));
+  const chosen = [$('fn').value, $('fc').value];
+  $('fn').innerHTML = '<option value="">All agents</option>' + nums.map(([n]) => `<option value="${n}">${esc(label(n))}</option>`).join('');
+  $('fc').innerHTML = '<option value="">All collections</option>' + [...new Set(products.flatMap(p => p.collections || []))].sort().map(c => `<option>${esc(c)}</option>`).join('');
+  [$('fn').value, $('fc').value] = chosen;
+  $('tools').hidden = view === 'agents' && !open;
+  $('fn').hidden = !!open;
+  const pager = list => {
+    const pages = Math.max(1, Math.ceil(list.length / 50)); page = Math.min(page, pages - 1);
+    return table(['Product & collections', 'Agent / number', '', ''], rows(list.slice(page * 50, page * 50 + 50))) +
+      `<div class="pager"><small>${list.length} listings · Page ${page + 1} of ${pages}</small><button data-p="-1" ${page ? '' : 'disabled'}>Previous</button><button data-p="1" ${page < pages - 1 ? '' : 'disabled'}>Next</button></div>`;
+  };
+  if (open) {
+    const mine = products.filter(p => p.number === open);
+    $('view').innerHTML = `<p><button data-back>← All agents</button></p><form class="card panel" id="edit">
+      <label>Agent name<input name="agent" value="${esc(agents[open])}"></label>
+      <label>WhatsApp number<input name="number" value="${esc(fmt(open))}" inputmode="tel" ${config.api || !mine.length ? '' : 'readonly'}></label>
+      <label>Status<select name="status"><option value="">Active</option><option value="1"${off[open] ? ' selected' : ''}>Off</option></select></label>
+      <button class="primary" ${busy ? 'disabled' : ''}>${busy ? 'Saving…' : 'Save'}</button><small>${mine.length} listings</small></form>` + pager(mine.filter(hit));
+  } else if (view === 'agents') {
+    $('view').innerHTML = `<form class="card panel" id="add"><label>Agent name<input name="agent" required></label><label>WhatsApp number<input name="number" inputmode="tel" placeholder="03XX XXXXXXX" required></label><button class="primary">Add agent</button></form>` +
+      table(['Agent', 'Number', 'Listings', 'Status', ''], nums.map(([n, c]) => `<tr><td><b>${agents[n] ? esc(agents[n]) : '<span class="mute">No name</span>'}</b></td>
+        <td class="num"><a href="https://wa.me/${n}" target="_blank" rel="noopener">${esc(fmt(n))}</a></td><td>${c}</td>
+        <td><span class="tag${off[n] ? ' warn' : ''}">${off[n] ? 'Off' : 'Active'}</span></td>
+        <td><button class="primary" data-open="${n}">Open / Edit</button></td></tr>`).join(''));
   } else if (view === 'mixed') {
     $('view').innerHTML = conflicts.filter(g => g.some(hit)).map(g => {
       const [[common, c], ...rest] = tally(g), tie = rest[0][1] === c;
-      return `<details class="card"><summary><b>${esc(g[0].title)}</b><span><span class="tag">${g.length} listings</span> <span class="tag warn">${rest.length + 1} numbers</span></span></summary>
+      return `<details class="card" data-k="${esc(key(g[0].title))}" ${openGroups.has(key(g[0].title)) ? 'open' : ''}><summary><b>${esc(g[0].title)}</b><span><span class="tag">${g.length} listings</span> <span class="tag warn">${rest.length + 1} numbers</span></span></summary>
         <div class="scroll"><table><tbody>${rows(g, tie ? '' : common)}</tbody></table></div></details>`;
     }).join('') || '<div class="card kpi mute">No results</div>';
-  } else {
-    const list = products.filter(hit), pages = Math.max(1, Math.ceil(list.length / 50));
-    page = Math.min(page, pages - 1);
-    $('view').innerHTML = table(['Product', 'Number', '', ''], rows(list.slice(page * 50, page * 50 + 50))) +
-      `<div class="pager"><small>${list.length} listings · Page ${page + 1} of ${pages}</small><button data-p="-1" ${page ? '' : 'disabled'}>Previous</button><button data-p="1" ${page < pages - 1 ? '' : 'disabled'}>Next</button></div>`;
-  }
+  } else $('view').innerHTML = pager(products.filter(hit));
 }
 
-$('nav').onclick = e => { const b = e.target.closest('[data-v]'); if (b) { view = b.dataset.v; page = 0; $('q').value = $('fn').value = ''; draw(); } };
-$('q').oninput = $('fn').onchange = () => { page = 0; draw(); };
+// Writes to Shopify through the connector, then shows the result here at once.
+async function setNumbers(list, number) {
+  busy = true; draw();
+  let done = [], error = '';
+  try {
+    const r = await fetch(config.api, { method: 'POST', body: JSON.stringify({ idToken: await auth.currentUser.getIdToken(), changes: list.map(p => ({ id: String(p.id), number })) }) });
+    const j = await r.json(); done = j.done || []; error = j.ok ? '' : j.error;
+  } catch { error = 'No reply from Shopify connector. Check Shopify before trying again.'; }
+  const patch = {};
+  for (const p of list) if (done.includes(String(p.id))) { p.number = number; patch[p.id] = { number, at: Date.now() }; }
+  busy = false;
+  if (done.length) await setDoc(doc(db, 'desk', 'changes'), patch, { merge: true }).catch(() => {});
+  draw();
+  toast(error ? `${done.length} of ${list.length} changed. ${error}` : `${done.length} changed in Shopify`);
+  return !error;
+}
+
+const save = (id, value) => setDoc(doc(db, 'desk', id), value, { merge: true });
+
+$('nav').onclick = e => { const b = e.target.closest('[data-v]'); if (b) { view = b.dataset.v; open = ''; page = 0; $('q').value = $('fn').value = $('fc').value = ''; draw(); } };
+$('q').oninput = $('fn').onchange = $('fc').onchange = () => { page = 0; draw(); };
+$('view').addEventListener('toggle', e => { const k = e.target.dataset.k; if (k) openGroups[e.target.open ? 'add' : 'delete'](k); }, true);
 $('view').onclick = e => {
-  const { open, p } = e.target.dataset;
-  if (open) { view = 'listings'; page = 0; $('q').value = ''; $('fn').value = open; draw(); }
-  if (p) { page += +p; draw(); scrollTo(0, 0); }
+  const d = e.target.dataset;
+  if (d.open) { open = d.open; page = 0; $('q').value = $('fc').value = $('fn').value = ''; draw(); }
+  if ('back' in d) { open = ''; page = 0; $('q').value = $('fc').value = ''; draw(); }
+  if (d.p) { page += +d.p; draw(); scrollTo(0, 0); }
 };
 $('view').onchange = async e => {
-  const { n, s } = e.target.dataset; if (!n && !s) return;
-  const [id, value] = n ? ['agents', { [n]: e.target.value.trim() }] : ['status', { [s]: e.target.value }];
-  try { await setDoc(doc(db, 'desk', id), value, { merge: true }); toast('Saved'); } catch { toast('Not saved. Try again.'); }
+  const id = e.target.dataset.id; if (!id) return;
+  const p = products.find(p => String(p.id) === id);
+  let n = e.target.value;
+  if (n === 'new') n = toIntl(prompt('New WhatsApp number (03XX XXXXXXX)') || '');
+  if (!n || !confirm(`Change the number in Shopify?\n${p.title}\n${p.number ? fmt(p.number) : 'No number'} → ${fmt(n)}`)) return draw();
+  await setNumbers([p], n);
+};
+$('view').onsubmit = async e => {
+  e.preventDefault();
+  const f = e.target.elements, name = f.agent.value.trim(), n = toIntl(f.number.value);
+  if (!n) return toast('Enter a valid mobile number');
+  try {
+    if (e.target.id === 'add') {
+      if (agents[n]) return toast('This number already belongs to ' + agents[n]);
+      await save('agents', { [n]: name }); return toast('Agent added');
+    }
+    const old = open, mine = products.filter(p => p.number === old), status = f.status.value;
+    if (n !== old) {
+      const other = agents[n] || products.some(p => p.number === n);
+      if (!confirm(`Change ${fmt(old)} to ${fmt(n)}?\n${mine.length} listings will change in Shopify.` + (other ? `\nThe new number is already in use (${label(n)}).` : ''))) return draw();
+      if (mine.length && !await setNumbers(mine, n)) return;
+      await save('agents', { [old]: deleteField(), [n]: name });
+      await save('status', { [old]: deleteField(), [n]: status });
+      open = n;
+    } else { await save('agents', { [n]: name }); await save('status', { [n]: status }); }
+    draw(); toast('Saved');
+  } catch { toast('Not saved. Try again.'); }
+};
+$('connect').onsubmit = async e => {
+  e.preventDefault();
+  try { await save('config', { api: e.target.querySelector('input').value.trim() }); toast('Connected'); } catch { toast('Not saved. Try again.'); }
 };
 $('csv').onclick = () => {
   const cell = v => `"${String(v).replace(/^[=+\-@]/, "'$&").replace(/"/g, '""')}"`;
-  const lines = [['Product', 'Number', 'Agent', 'Link'], ...products.map(p => [p.title, p.number && fmt(p.number), agents[p.number] || '', 'https://www.alburaqhub.com/products/' + p.handle])];
+  const lines = [['Product', 'Collections', 'Number', 'Agent', 'Link'], ...products.map(p => [p.title, (p.collections || []).join('; '), p.number && fmt(p.number), agents[p.number] || '', 'https://www.alburaqhub.com/products/' + p.handle])];
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob(['\ufeff' + lines.map(r => r.map(cell).join(',')).join('\n')], { type: 'text/csv' }));
   a.download = 'whatsapp-numbers.csv'; a.click();
@@ -155,13 +224,17 @@ onAuthStateChanged(auth, user => {
       const r = await fetch(DATA, { cache: 'no-store' });
       if (!r.ok) return toast('Data is not ready. Reload in a few minutes.');
       const d = await r.json();
-      products = d.products; $('when').textContent = 'Last synced ' + new Date(d.updatedAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
+      products = d.products; synced = Date.parse(d.updatedAt); $('when').textContent = 'Last synced ' + new Date(d.updatedAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
     }
+    // Numbers changed here after the last sync.
+    for (const p of products) if (changes[p.id]?.at > synced) p.number = changes[p.id].number;
     $('app').hidden = false;
-    if (!$('view').contains(document.activeElement) || view !== 'agents') draw();
+    if (!$('view').contains(document.activeElement)) draw();
   };
   stop = [onSnapshot(doc(db, 'desk', 'agents'), s => { agents = s.data() || {}; ready(); }, denied),
-          onSnapshot(doc(db, 'desk', 'status'), s => { off = s.data() || {}; ready(); }, denied)];
+          onSnapshot(doc(db, 'desk', 'status'), s => { off = s.data() || {}; ready(); }, denied),
+          onSnapshot(doc(db, 'desk', 'config'), s => { config = s.data() || {}; ready(); }, denied),
+          onSnapshot(doc(db, 'desk', 'changes'), s => { changes = s.data() || {}; ready(); }, denied)];
 });
 </script>
 </body>
