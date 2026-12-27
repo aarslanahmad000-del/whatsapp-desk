@@ -16,7 +16,12 @@ button{cursor:pointer}button.on{background:#128c4a;color:#fff;border-color:#128c
 </style>
 </head>
 <body>
-<header><h2>WhatsApp Desk</h2><div><span id="when"></span> <button id="login">Sign in with Google</button></div></header>
+<header><h2>WhatsApp Desk</h2><div><span id="when"></span> <button id="logout" hidden>Sign out</button></div></header>
+<form id="login" hidden>
+  <input id="em" type="email" placeholder="Email" autocomplete="username" required>
+  <input id="pw" type="password" placeholder="Password" autocomplete="current-password" required>
+  <button>Sign in</button>
+</form>
 <main id="app" hidden>
   <div id="tabs"></div>
   <input id="q" placeholder="Search product, number or agent">
@@ -25,7 +30,7 @@ button{cursor:pointer}button.on{background:#128c4a;color:#fff;border-color:#128c
 <p id="msg"></p>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
 import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
 const config = await (await fetch('/__/firebase/init.json')).json();
 const app = initializeApp(config), auth = getAuth(app), db = getFirestore(app);
@@ -75,10 +80,15 @@ $('list').onchange = async e => {
   try { await setDoc(doc(db, 'desk', 'agents'), { [n]: e.target.value.trim() }, { merge: true }); $('msg').textContent = 'Saved.'; }
   catch (err) { $('msg').textContent = 'Not saved: ' + err.code; }
 };
-$('login').onclick = () => auth.currentUser ? signOut(auth) : signInWithPopup(auth, new GoogleAuthProvider());
+$('login').onsubmit = async e => {
+  e.preventDefault();
+  try { await signInWithEmailAndPassword(auth, $('em').value.trim(), $('pw').value); $('pw').value = ''; }
+  catch { $('msg').textContent = 'Wrong email or password.'; }
+};
+$('logout').onclick = () => signOut(auth);
 
 onAuthStateChanged(auth, user => {
-  stop?.(); $('app').hidden = true; $('msg').textContent = ''; $('login').textContent = user ? 'Sign out' : 'Sign in with Google';
+  stop?.(); $('app').hidden = true; $('msg').textContent = ''; $('login').hidden = !!user; $('logout').hidden = !user;
   if (!user) return;
   stop = onSnapshot(doc(db, 'desk', 'agents'), async s => {
     agents = s.data() || {};
