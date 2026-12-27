@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WhatsApp Desk</title>
+<style>
+:root{font-family:system-ui,sans-serif;color:#14211b;background:#f4f6f5}
+body{padding:16px;max-width:1000px;margin:auto}
+header{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+button,input{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid #c9d3cd;background:#fff}
+button{cursor:pointer}button.on{background:#128c4a;color:#fff;border-color:#128c4a}
+#tabs{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.card{background:#fff;border:1px solid #dde4e0;border-radius:10px;padding:12px;margin:8px 0}
+.row{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-top:1px solid #eef1ef;flex-wrap:wrap}
+.bad{color:#b3261e;font-weight:600}a{color:#0b6b39}#q{width:100%;box-sizing:border-box;margin:8px 0}
+</style>
+</head>
+<body>
+<header><h2>WhatsApp Desk</h2><div><span id="when"></span> <button id="login">Sign in with Google</button></div></header>
+<main id="app" hidden>
+  <div id="tabs"></div>
+  <input id="q" placeholder="Search product, number or agent">
+  <div id="list"></div>
+</main>
+<p id="msg"></p>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+const config = await (await fetch('/__/firebase/init.json')).json();
+const app = initializeApp(config), auth = getAuth(app), db = getFirestore(app);
+const DATA = 'https://raw.githubusercontent.com/aarslanahmad000-del/whatsapp-desk/main/data.json';
+const ADMIN = 'https://admin.shopify.com/store/al-buraq-9451/products/';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let products = [], agents = {}, tab = 'mismatch', stop;
+
+const key = t => t.toLowerCase().replace(/buy\s*\d\s*get\s*\d\s*(free)?|\bcopy\b|[^a-z0-9]+/g, ' ').trim();
+function groups() {
+  const m = new Map();
+  for (const p of products) { const k = key(p.title); if (!m.has(k)) m.set(k, []); m.get(k).push(p); }
+  return [...m.values()];
+}
+const mismatch = g => new Set(g.map(p => p.number).filter(Boolean)).size > 1;
+const who = n => agents[n] || 'No agent';
+const line = p => `<div class="row"><a href="https://www.alburaqhub.com/products/${esc(p.handle)}" target="_blank">${esc(p.title)}</a>
+  <span>${p.number ? esc(p.number) + ' · ' + esc(who(p.number)) : '<span class="bad">No number</span>'} · <a href="${ADMIN}${p.id}" target="_blank">Edit</a></span></div>`;
+
+function draw() {
+  const all = groups(), numbers = [...new Set(products.map(p => p.number).filter(Boolean))];
+  const tabs = { mismatch: ['Different numbers', all.filter(mismatch).length], missing: ['Missing', products.filter(p => !p.number).length],
+    numbers: ['Numbers & agents', numbers.length], all: ['All products', products.length] };
+  $('tabs').innerHTML = Object.entries(tabs).map(([k, [l, n]]) => `<button data-t="${k}" class="${k === tab ? 'on' : ''}">${l} (${n})</button>`).join('');
+  const q = $('q').value.toLowerCase();
+  const hit = p => (p.title + ' ' + p.number + ' ' + who(p.number)).toLowerCase().includes(q);
+  let html = '';
+  if (tab === 'numbers') {
+    html = numbers.map(n => ({ n, list: products.filter(p => p.number === n) })).filter(x => !q || x.list.some(hit))
+      .sort((a, b) => b.list.length - a.list.length)
+      .map(x => `<div class="card"><b>${esc(x.n)}</b> · ${x.list.length} listings<br>
+        <input data-n="${esc(x.n)}" value="${esc(agents[x.n])}" placeholder="Agent name"><details><summary>Show listings</summary>${x.list.map(line).join('')}</details></div>`).join('');
+  } else if (tab === 'missing') {
+    html = `<div class="card">${products.filter(p => !p.number && hit(p)).map(line).join('') || 'Nothing missing.'}</div>`;
+  } else {
+    html = all.filter(g => (tab !== 'mismatch' || mismatch(g)) && g.some(hit))
+      .map(g => `<div class="card"><b>${esc(g[0].title)}</b> · ${g.length} listing(s) ${mismatch(g) ? '<span class="bad">Different numbers</span>' : ''}${g.map(line).join('')}</div>`).join('') || 'Nothing found.';
+  }
+  $('list').innerHTML = html;
+}
+
+$('tabs').onclick = e => { const t = e.target.dataset.t; if (t) { tab = t; draw(); } };
+$('q').oninput = draw;
+$('list').onchange = async e => {
+  const n = e.target.dataset.n; if (!n) return;
+  try { await setDoc(doc(db, 'desk', 'agents'), { [n]: e.target.value.trim() }, { merge: true }); $('msg').textContent = 'Saved.'; }
+  catch (err) { $('msg').textContent = 'Not saved: ' + err.code; }
+};
+$('login').onclick = () => auth.currentUser ? signOut(auth) : signInWithPopup(auth, new GoogleAuthProvider());
+
+onAuthStateChanged(auth, user => {
+  stop?.(); $('app').hidden = true; $('msg').textContent = ''; $('login').textContent = user ? 'Sign out' : 'Sign in with Google';
+  if (!user) return;
+  stop = onSnapshot(doc(db, 'desk', 'agents'), async s => {
+    agents = s.data() || {};
+    if (!products.length) {
+      const r = await fetch(DATA, { cache: 'no-store' });
+      if (!r.ok) { $('msg').textContent = 'Data is not ready yet. Try again in a few minutes.'; return; }
+      const d = await r.json();
+      products = d.products; $('when').textContent = 'Updated ' + new Date(d.updatedAt).toLocaleString();
+    }
+    $('app').hidden = false; draw();
+  }, () => { $('msg').textContent = 'Not allowed yet. Your user ID: ' + user.uid; });
+});
+</script>
+</body>
+</html>
