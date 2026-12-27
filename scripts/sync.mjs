@@ -30,7 +30,7 @@ function numberFrom(html) {
 const out = [];
 let failed = 0;
 for (const p of products) {
-  const row = { id: p.id, title: p.title, handle: p.handle, number: '' };
+  const row = { id: p.id, title: p.title, handle: p.handle, image: p.images[0]?.src || '', number: '' };
   try {
     row.number = numberFrom(await (await get(`${STORE}/products/${p.handle}`)).text());
   } catch {
