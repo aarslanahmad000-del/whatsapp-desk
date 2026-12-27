@@ -27,10 +27,25 @@ function numberFrom(html) {
   return own ? own.match(/wa\.me\/\+?(\d+)/)[1] : '';
 }
 
+// Collections of each product, from the public store.
+const inCollections = new Map();
+for (let page = 1; ; page++) {
+  const { collections } = await (await get(`${STORE}/collections.json?limit=250&page=${page}`)).json();
+  if (!collections.length) break;
+  for (const c of collections) {
+    for (let n = 1; ; n++) {
+      const { products: list } = await (await get(`${STORE}/collections/${c.handle}/products.json?limit=250&page=${n}`)).json();
+      for (const p of list) inCollections.set(p.id, [...(inCollections.get(p.id) || []), c.title]);
+      await sleep(600);
+      if (list.length < 250) break;
+    }
+  }
+}
+
 const out = [];
 let failed = 0;
 for (const p of products) {
-  const row = { id: p.id, title: p.title, handle: p.handle, image: p.images[0]?.src || '', number: '' };
+  const row = { id: p.id, title: p.title, handle: p.handle, image: p.images[0]?.src || '', collections: inCollections.get(p.id) || [], number: '' };
   try {
     row.number = numberFrom(await (await get(`${STORE}/products/${p.handle}`)).text());
   } catch {
